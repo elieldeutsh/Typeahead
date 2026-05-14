@@ -52,6 +52,8 @@ namespace Blazored.Typeahead
         [Parameter] public bool StopPropagation { get; set; } = false;
         [Parameter] public bool PreventDefault { get; set; } = false;
 
+        [Parameter] public EventCallback<Exception> OnError { get; set; }
+
         private bool IsSearching { get; set; } = false;
         private bool IsShowingSuggestions { get; set; } = false;
         private bool IsShowingMask { get; set; } = false;
@@ -377,23 +379,42 @@ namespace Blazored.Typeahead
 
         private async void Search(Object source, ElapsedEventArgs e)
         {
-            if (_searchText.Length < MinimumLength)
+            try
             {
-                ShowHelpTemplate = true;
+                if (_searchText.Length < MinimumLength)
+                {
+                    ShowHelpTemplate = true;
+                    await InvokeAsync(StateHasChanged);
+                    return;
+                }
+
+                ShowHelpTemplate = false;
+                IsSearching = true;
                 await InvokeAsync(StateHasChanged);
-                return;
+                Suggestions = (await SearchMethod?.Invoke(_searchText)).Take(MaximumSuggestions).ToArray();
+
+                IsSearching = false;
+                IsShowingSuggestions = true;
+                await HookOutsideClick();
+                SelectedIndex = 0;
+                await InvokeAsync(StateHasChanged);
             }
+            catch (TaskCanceledException)
+            {
+                // Component was disposed mid-search (e.g. navigation away) — not an error.
+                IsSearching = false;
+            }
+            catch (Exception ex)
+            {
+                IsSearching = false;
+                await InvokeAsync(async () =>
+                {
+                    if (OnError.HasDelegate)
+                        await OnError.InvokeAsync(ex);
 
-            ShowHelpTemplate = false;
-            IsSearching = true;
-            await InvokeAsync(StateHasChanged);
-            Suggestions = (await SearchMethod?.Invoke(_searchText)).Take(MaximumSuggestions).ToArray();
-
-            IsSearching = false;
-            IsShowingSuggestions = true;
-            await HookOutsideClick();
-            SelectedIndex = 0;
-            await InvokeAsync(StateHasChanged);
+                    StateHasChanged();
+                });
+            }
         }
 
         private async Task HookOutsideClick()
