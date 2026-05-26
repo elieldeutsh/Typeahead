@@ -3,7 +3,6 @@ using Microsoft.AspNetCore.Components.Forms;
 using Microsoft.AspNetCore.Components.Web;
 using Microsoft.JSInterop;
 using System.Linq.Expressions;
-using System.Timers;
 
 namespace Blazored.Typeahead
 {
@@ -11,7 +10,9 @@ namespace Blazored.Typeahead
     {
         private EditContext _editContext;
         private FieldIdentifier _fieldIdentifier;
-        private System.Timers.Timer _debounceTimer;
+        private CancellationTokenSource _debounceCts;
+        private bool _isDebouncing;
+        private bool _pendingFocus;
         private string _searchText = string.Empty;
         private bool _eventsHookedUp = false;
         private ElementReference _searchInput;
@@ -67,13 +68,16 @@ namespace Blazored.Typeahead
 
                 if (value.Length == 0)
                 {
-                    _debounceTimer.Stop();
+                    _debounceCts?.Cancel();
+                    _isDebouncing = false;
                     SelectedIndex = -1;
                 }
                 else
                 {
-                    _debounceTimer.Stop();
-                    _debounceTimer.Start();
+                    _debounceCts?.Cancel();
+                    _debounceCts = new CancellationTokenSource();
+                    _isDebouncing = true;
+                    _ = DebounceSearch(_debounceCts.Token);
                 }
             }
         }
@@ -108,11 +112,6 @@ namespace Blazored.Typeahead
                 throw new InvalidOperationException($"{GetType()} requires a {nameof(ResultTemplate)} parameter.");
             }
 
-            _debounceTimer = new System.Timers.Timer();
-            _debounceTimer.Interval = Debounce;
-            _debounceTimer.AutoReset = false;
-            _debounceTimer.Elapsed += Search;
-
             _editContext = CascadedEditContext;
             _fieldIdentifier = IsMultiselect ? FieldIdentifier.Create(ValuesExpression) : FieldIdentifier.Create(ValueExpression);
 
@@ -125,6 +124,12 @@ namespace Blazored.Typeahead
             {
                 await Interop.AddKeyDownEventListener(JSRuntime, _searchInput);
                 _eventsHookedUp = true;
+            }
+
+            if (_pendingFocus && !Disabled)
+            {
+                _pendingFocus = false;
+                await Interop.Focus(JSRuntime, _searchInput);
             }
         }
 
@@ -167,18 +172,15 @@ namespace Blazored.Typeahead
             }
 
             _editContext?.NotifyFieldChanged(_fieldIdentifier);
-
-            await Task.Delay(250); // Possible race condition here.
-            await Interop.Focus(JSRuntime, _searchInput);
+            _pendingFocus = true;
         }
 
         private async Task HandleClickOnMask()
         {
             SearchText = "";
             IsShowingMask = false;
+            _pendingFocus = true;
 
-            await Task.Delay(250); // Possible race condition here.
-            await Interop.Focus(JSRuntime, _searchInput);
             await HookOutsideClick();
         }
 
@@ -230,8 +232,7 @@ namespace Blazored.Typeahead
             if (args.Key.Length == 1)
             {
                 IsShowingMask = false;
-                await Task.Delay(250); // Possible race condition here.
-                await Interop.Focus(JSRuntime, _searchInput);
+                _pendingFocus = true;
                 SearchText = args.Key;
             }
         }
@@ -375,7 +376,22 @@ namespace Blazored.Typeahead
             return index == SelectedIndex ? resultClass : string.Empty;
         }
 
-        private async void Search(Object source, ElapsedEventArgs e)
+        private async Task DebounceSearch(CancellationToken cancellationToken)
+        {
+            try
+            {
+                await Task.Delay(Debounce, cancellationToken);
+            }
+            catch (TaskCanceledException)
+            {
+                return;
+            }
+
+            _isDebouncing = false;
+            await Search();
+        }
+
+        private async Task Search()
         {
             if (_searchText.Length < MinimumLength)
             {
@@ -387,7 +403,7 @@ namespace Blazored.Typeahead
             ShowHelpTemplate = false;
             IsSearching = true;
             await InvokeAsync(StateHasChanged);
-            Suggestions = (await SearchMethod?.Invoke(_searchText)).Take(MaximumSuggestions).ToArray();
+            Suggestions = (await SearchMethod.Invoke(_searchText)).Take(MaximumSuggestions).ToArray();
 
             IsSearching = false;
             IsShowingSuggestions = true;
@@ -478,7 +494,7 @@ namespace Blazored.Typeahead
             return SelectResult(Suggestions[SelectedIndex]);
         }
 
-        private bool IsSearchingOrDebouncing => IsSearching || _debounceTimer.Enabled;
+        private bool IsSearchingOrDebouncing => IsSearching || _isDebouncing;
         private bool ShowNotFound()
         {
             return IsShowingSuggestions &&
@@ -496,7 +512,8 @@ namespace Blazored.Typeahead
         {
             if (disposing)
             {
-                _debounceTimer.Dispose();
+                _debounceCts?.Cancel();
+                _debounceCts?.Dispose();
             }
         }
 
